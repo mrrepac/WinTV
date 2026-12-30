@@ -10,6 +10,7 @@ public sealed class StreamRecovery
     bool started;
 
     public int Retries { get; private set; }
+    public bool IsPaused => phase == Phase.Paused;
     public bool WaitingToRetry => phase == Phase.RetryDelay;
     public bool CanReselect => phase is Phase.RetryDelay or Phase.Finished;
     public bool AcceptEvents => phase is Phase.Loading or Phase.Playing or Phase.Paused;

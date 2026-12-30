@@ -26,6 +26,7 @@ public sealed class Channel : INotifyPropertyChanged
     public string CatchupType { get; set; } = "";
     public string CatchupSource { get; set; } = "";
 
+    public string Initial => Name.Length == 0 ? "?" : StringInfo.GetNextTextElement(Name).ToUpperInvariant();
     public string Key => string.IsNullOrEmpty(TvgId) ? Name : TvgId;
     public bool HasArchive => ArchiveDays > 0;
 

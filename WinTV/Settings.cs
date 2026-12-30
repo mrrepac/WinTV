@@ -55,8 +55,13 @@ public sealed class Settings
     /// <summary>Активный плейлист (первый, если выбранный удалён). null — плейлистов нет.</summary>
     [JsonIgnore] public Playlist? Active => Playlists.FirstOrDefault(p => p.Id == ActivePlaylist) ?? Playlists.FirstOrDefault();
 
-    public static string Dir { get; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WinTV");
+#if WINTV_PREVIEW
+    public static readonly bool IsPreview = true;
+#else
+    public static readonly bool IsPreview = false;
+#endif
+    public static string Dir { get; } = AppContext.GetData("WinTV.DataDirectory") as string ?? Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), IsPreview ? "WinTV-Preview" : "WinTV");
 
     static string FilePath => Path.Combine(Dir, "settings.json");
 
@@ -79,6 +84,8 @@ public sealed class Settings
             catch (Exception ex) { AppLog.Error("Settings load", ex); }
         }
         s ??= new Settings();
+        s.Volume = Math.Clamp(s.Volume, 0, 150);
+        s.NetworkCaching = Math.Clamp(s.NetworkCaching, 100, 20000);
         if (s.Migrate()) s.Save();
         return s;
     }

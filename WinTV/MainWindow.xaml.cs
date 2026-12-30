@@ -22,7 +22,10 @@ public partial class MainWindow : Window
     Playlist Pl => _s.Active ?? NoPlaylist;
     readonly HttpClient _http;
     CancellationTokenSource? _loadCts;
-    bool _closing;
+    bool _closing, _loading;
+    string? _playlistError, _playlistWarning, _epgMessage;
+    string _status = "";
+    bool _suppressGroupChange;
     LibVLC? _vlc;
     VlcPlayer? _player;
 
@@ -56,6 +59,13 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        Title = Settings.IsPreview ? $"WinTV {Updater.CurrentVersion} Preview" : "WinTV";
+        Width = Math.Min(Width, SystemParameters.WorkArea.Width);
+        Height = Math.Min(Height, SystemParameters.WorkArea.Height);
+        LayoutRoot.SizeChanged += (_, _) => ArrangePanels();
+        EpgPanel.IsVisibleChanged += (_, _) => ArrangePanels();
+        Overlay.SizeChanged += (_, _) => ArrangeControls();
+        PlayPauseBtn.IsEnabled = false;
         _sidebarVisible = _s.SidebarVisible;
         Topmost = _s.AlwaysOnTop;
         DarkTitleBar.Apply(this);
@@ -97,6 +107,7 @@ public partial class MainWindow : Window
 
     async void OnLoaded(object? sender, EventArgs e)
     {
+        ContentRendered -= OnLoaded;
         SetStatus("Запуск плеера…");
         // Первая инициализация LibVLC (сканирование плагинов) занимает секунды — не держим UI.
         _vlc = await Task.Run(() =>
@@ -122,7 +133,7 @@ public partial class MainWindow : Window
         _player.Native.Playing += (_, _) => PostPlayerEvent(() => { OnPlaying(); UpdatePlayPauseBtn(); UpdateControlsInfo(); });
         _player.Native.Buffering += (_, a) => PostPlayerEvent(() =>
         {
-            if (!_recovery.AcceptEvents) return;
+            if (!_recovery.AcceptEvents || _recovery.IsPaused) return;
             _recovery.Buffering(a.Cache >= 100, Environment.TickCount64);
             if (a.Cache < 100) ShowCenter($"Буферизация {a.Cache:0}%"); else HideCenter();
         });
@@ -132,11 +143,11 @@ public partial class MainWindow : Window
         _player.Native.EndReached += (_, _) => PostPlayerEvent(OnStreamEnded);
         Video.MediaPlayer = _player.Native;
 
-        if (_s.Active == null && !OpenSettings()) return;
+        if (_s.Active == null && IsEnabled) OpenSettings();
         Topmost = _s.AlwaysOnTop;
         UpdatePinBtn();
         UpdatePlaylistButton();
-        _ = CheckForUpdateAsync();
+        if (!Settings.IsPreview) _ = CheckForUpdateAsync();
         UpdateVolumeUi();
         UpdatePlayPauseBtn();
         await LoadAllAsync(autoplay: true);
@@ -165,91 +176,168 @@ public partial class MainWindow : Window
         _s.Save();
     }
 
-    async Task LoadAllAsync(bool autoplay)
+    async Task LoadAllAsync(bool autoplay, bool forceRefresh = false)
     {
-        if (_closing) return;
+        if (_closing || _player == null) return;
+        if (_s.Active == null)
+        {
+            SetStatus("Плейлист не добавлен");
+            UpdateIdlePanel();
+            return;
+        }
         _loadCts?.Cancel();
         _loadCts?.Dispose();
         _loadCts = new CancellationTokenSource();
         var ct = _loadCts.Token;
         var playlist = Pl;
-        SetStatus("Загрузка плейлиста…");
+        _loading = true;
+        _playlistError = null;
+        _playlistWarning = null;
+        UpdateIdlePanel();
+        SetStatus(forceRefresh ? "Обновление плейлиста…" : "Открываем плейлист…");
         List<Channel> channels;
         string? epgUrl, warning;
         try
         {
-            (channels, epgUrl, warning) = await PlaylistLoader.LoadAsync(playlist.Url, playlist.CacheFile, _http, ct);
+            (channels, epgUrl, warning) = await PlaylistLoader.LoadAsync(
+                playlist.Url, playlist.CacheFile, _http, ct, forceRefresh, cached =>
+                {
+                    if (ct.IsCancellationRequested || playlist != Pl || _all.Count != 0) return;
+                    ApplyChannels(cached, autoplay);
+                    autoplay = false;
+                    _epgMessage = "Обновление плейлиста…";
+                    SetStatus($"Каналов: {_visible.Count} · обновление плейлиста…");
+                });
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
         catch (Exception ex)
         {
             AppLog.Error("Playlist/EPG loading", ex);
-            if (!ct.IsCancellationRequested && playlist == Pl)
-                SetStatus("Не удалось загрузить плейлист: " + ex.Message);
+            if (ct.IsCancellationRequested || playlist != Pl) return;
+            _loading = false;
+            _playlistError = ex switch
+            {
+                InvalidDataException => ex.Message,
+                OperationCanceledException => "Сервер не ответил за 20 секунд.",
+                HttpRequestException { StatusCode: { } code } => $"Сервер вернул ошибку {(int)code}. Проверьте ссылку и доступ.",
+                _ => "Проверьте подключение к сети и ссылку в настройках."
+            };
+            SetStatus("Не удалось обновить плейлист. " + _playlistError);
+            UpdateIdlePanel();
+            if (_all.Count > 0) ShowToast("Не удалось обновить плейлист");
             return;
         }
         if (ct.IsCancellationRequested || playlist != Pl) return;
-        foreach (var c in channels) c.IsFavorite = playlist.Favorites.Contains(c.Key);
+        _loading = false;
+        _playlistWarning = warning;
+        _epgMessage = null;
+        if (channels != _all) ApplyChannels(channels, autoplay);
+        SetStatus($"Каналов: {_visible.Count}");
+        _ = LoadEpgAsync(string.IsNullOrWhiteSpace(playlist.EpgUrl) ? epgUrl : playlist.EpgUrl, channels, ct);
+    }
+
+    void ApplyChannels(List<Channel> channels, bool autoplay)
+    {
+        foreach (var c in channels) c.IsFavorite = Pl.Favorites.Contains(c.Key);
+        var oldChannel = _current;
         var oldKey = _current?.Key;
+        var hadSearchFocus = SearchBox.IsKeyboardFocusWithin;
         if (_current != null) _current.IsPlaying = false;
         var previousKey = _previous?.Key;
         _all = channels;
         _previous = channels.FirstOrDefault(c => c.Key == previousKey);
         _epgChannel = null;
+        EpgList.ItemsSource = null;
         EpgPanel.Visibility = Visibility.Collapsed;
         _current = null;
         RebuildGroups();
 
-        SetStatus($"Каналов: {_all.Count}" + (warning == null ? "" : " · " + warning));
-
         var lastKey = oldKey ?? (_s.NoHistory ? null : Pl.LastChannel);
-        var last = lastKey == null ? null : _visible.FirstOrDefault(c => c.Key == lastKey);
+        var last = lastKey == null ? null : _visible.FirstOrDefault(c => c.Key == lastKey && c.Url == oldChannel?.Url)
+            ?? _visible.FirstOrDefault(c => c.Key == lastKey);
         if (last != null)
         {
-            if (!_view.Contains(last)) SelectGroup(AllGroup);
-            if (autoplay || oldKey != null) Play(last);
-            ChannelList.SelectedItem = last;
-            ChannelList.ScrollIntoView(last);
+            if (autoplay && !_view.Contains(last)) SelectGroup(AllGroup);
+            if (oldChannel?.Url == last.Url && !_recovery.CanReselect)
+            {
+                _current = last;
+                last.IsPlaying = true;
+                UpdateControlsInfo();
+            }
+            else if (autoplay || oldKey != null) Play(last);
+            if (_view.Contains(last))
+            {
+                ChannelList.SelectedItem = last;
+                ChannelList.ScrollIntoView(last);
+            }
         }
-        else if (oldKey != null)
-        {
-            _archive = null;
-            _recovery.Reset();
-            KeepAwake.Set(false);
-            HideCenter();
-            Osd.Visibility = Visibility.Collapsed;
-            UpdateControlsInfo();
-            if (_player != null) { var player = _player; await player.StopAsync(); }
-            if (ct.IsCancellationRequested || playlist != Pl) return;
-            UpdatePlayPauseBtn();
-        }
-        FocusList(ChannelList);
-
-        _ = LoadEpgAsync(string.IsNullOrWhiteSpace(playlist.EpgUrl) ? epgUrl : playlist.EpgUrl, channels, ct);
+        else if (oldKey != null) StopPlayback();
+        UpdateIdlePanel();
+        if (!hadSearchFocus && (autoplay || IsKeyboardFocused) && ChannelsPanel.IsVisible) FocusList(ChannelList);
     }
 
     async Task LoadEpgAsync(string? url, List<Channel> channels, CancellationToken ct)
     {
-        if (string.IsNullOrWhiteSpace(url)) return;
-        var count = _all.Count;
-        SetStatus($"Каналов: {count} · загрузка программы передач…");
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            _epgMessage = "Укажите ссылку на XMLTV в настройках плейлиста";
+            if (EpgPanel.IsVisible) ShowEpg(_epgChannel);
+            return;
+        }
+        var count = _visible.Count;
+        var file = Epg.CacheFile(url);
+        bool haveGuide = false;
         try
         {
-            var file = await Epg.EnsureFileAsync(url, _http, ct);
-            var map = await Task.Run(() => Epg.Load(file, channels), ct);
-            if (ct.IsCancellationRequested || channels != _all) return;
-            foreach (var (ch, list) in map) ch.Programmes = list;
-            UpdateNowAll();
-            SetStatus($"Каналов: {count} · программа есть для {map.Count}");
-            if (EpgPanel.Visibility == Visibility.Visible) ShowEpg(_epgChannel);
-            if (Osd.Visibility == Visibility.Visible) FillOsd();
+            if (File.Exists(file))
+            {
+                _epgMessage = "Чтение программы с диска…";
+                SetStatus($"Каналов: {count} · чтение программы с диска…");
+                try
+                {
+                    await ReadGuideAsync(file, channels, ct);
+                    haveGuide = true;
+                    if (Epg.IsFresh(file)) return;
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException or System.Xml.XmlException)
+                {
+                    AppLog.Error("EPG cache", ex);
+                }
+            }
+
+            ct.ThrowIfCancellationRequested();
+            if (!haveGuide) _epgMessage = "Загрузка программы передач…";
+            SetStatus($"Каналов: {count} · обновление программы с сервера…");
+            await Epg.EnsureFileAsync(url, _http, ct, forceRefresh: true);
+            await ReadGuideAsync(file, channels, ct);
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            AppLog.Error("Playlist/EPG loading", ex);
-            if (!ct.IsCancellationRequested && channels == _all)
-                SetStatus($"Каналов: {count} · программа не загрузилась: {ex.Message}");
+            if (ct.IsCancellationRequested || channels != _all) return;
+            AppLog.Error("EPG loading", ex);
+            if (haveGuide)
+            {
+                SetStatus($"Каналов: {count} · программа с диска, обновление не удалось");
+                return;
+            }
+            _epgMessage = "Не удалось загрузить программу. Проверьте ссылку на XMLTV в настройках.";
+            SetStatus($"Каналов: {count} · программа не загрузилась");
+            if (EpgPanel.IsVisible) ShowEpg(_epgChannel);
         }
+    }
+
+    async Task ReadGuideAsync(string file, List<Channel> channels, CancellationToken ct)
+    {
+        var map = await Task.Run(() => Epg.Load(file, channels, ct), ct);
+        ct.ThrowIfCancellationRequested();
+        if (channels != _all) return;
+        foreach (var ch in channels) ch.Programmes = map.GetValueOrDefault(ch);
+        _epgMessage = null;
+        UpdateNowAll();
+        SetStatus($"Каналов: {_visible.Count} · с программой: {_visible.Count(map.ContainsKey)}");
+        if (EpgPanel.IsVisible) ShowEpg(_epgChannel);
+        if (Osd.Visibility == Visibility.Visible) FillOsd();
     }
 
     void RebuildGroups()
@@ -265,9 +353,20 @@ public partial class MainWindow : Window
         };
         groups.AddRange(_visible.GroupBy(c => c.Group).Select(g => new GroupItem(g.Key, g.Count())));
         var keepGroup = (GroupList.SelectedItem as GroupItem)?.Name ?? (_s.NoHistory ? null : Pl.LastGroup);
+        _suppressGroupChange = true;
         GroupList.ItemsSource = groups;
         GroupList.SelectedItem = groups.FirstOrDefault(g => g.Name == keepGroup) ?? groups[1];
+        _suppressGroupChange = false;
+        if (_current != null && !_visible.Contains(_current)) StopPlayback();
+        if (_previous != null && !_visible.Contains(_previous)) _previous = null;
+        if (_epgChannel != null && !_visible.Contains(_epgChannel))
+        {
+            EpgPanel.Visibility = Visibility.Collapsed;
+            _epgChannel = null;
+            EpgList.ItemsSource = null;
+        }
         ApplyFilter();
+        UpdateIdlePanel();
     }
 
     void ToggleHiddenGroups()
@@ -276,6 +375,7 @@ public partial class MainWindow : Window
         if (!_showHidden && !Pin.Ask(this, _s.HiddenPinHash)) return;
         _showHidden = !_showHidden;
         RebuildGroups();
+        SetStatus($"Каналов: {_visible.Count}");
         ShowToast(_showHidden ? "Скрытые группы показаны" : "Скрытые группы спрятаны");
     }
 
@@ -283,15 +383,75 @@ public partial class MainWindow : Window
     {
         var now = DateTime.Now;
         foreach (var c in _all) c.UpdateNow(now);
+        UpdateControlsInfo();
     }
 
-    void SetStatus(string text) => StatusText.Text = text;
+    void SetStatus(string text)
+    {
+        _status = text;
+        UpdateStatus();
+    }
+
+    void UpdateStatus()
+    {
+        string text = _playlistWarning == null ? _status : $"{_playlistWarning} · {_status}";
+        StatusText.Text = string.IsNullOrWhiteSpace(SearchBox.Text) ? text : $"Найдено: {_view.Count} · {text}";
+    }
+
+    void UpdateIdlePanel()
+    {
+        IdlePanel.Visibility = _current == null ? Visibility.Visible : Visibility.Collapsed;
+        if (_current != null) return;
+        var (title, hint, action) = _s.Active == null
+            ? ("Добавьте плейлист", "Понадобится ссылка M3U или M3U8 от вашего провайдера.", "Открыть настройки")
+            : _loading && _all.Count == 0 ? ("Открываем плейлист…", Pl.Name, "")
+            : _playlistError != null && _all.Count == 0 ? ("Плейлист недоступен", _playlistError, "Повторить")
+            : _visible.Count == 0 ? ("Все группы скрыты", "Чтобы увидеть каналы, откройте скрытые группы.", "Показать группы")
+            : ("Выберите канал", "Нажмите на канал в списке или введите его номер.", "Найти канал");
+        IdleTitle.Text = title;
+        IdleHint.Text = hint;
+        IdleAction.Content = action;
+        IdleAction.Visibility = action.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    void IdleAction_Click(object sender, RoutedEventArgs e)
+    {
+        Activate();
+        if (_s.Active == null) Settings_Click(sender, e);
+        else if (_all.Count == 0) Reload_Click(sender, e);
+        else if (_visible.Count == 0) ToggleHiddenGroups();
+        else FocusSearch();
+    }
+
+    void FocusSearch()
+    {
+        if (_fullscreen) ToggleFullscreen();
+        EpgPanel.Visibility = Visibility.Collapsed;
+        if (!_sidebarVisible) SetSidebarVisible(true);
+        SearchBox.Focus();
+        SearchBox.SelectAll();
+    }
+
+    void ClearSearch_Click(object sender, RoutedEventArgs e)
+    {
+        SearchBox.Clear();
+        SearchBox.Focus();
+    }
+
+    void EmptyAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (SearchBox.Text.Trim().Length > 0) ClearSearch_Click(sender, e);
+        else SelectGroup(AllGroup);
+    }
 
     // ---------- Списки ----------
 
     void GroupList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (GroupList.SelectedItem is GroupItem g) { Pl.LastGroup = _s.NoHistory ? null : g.Name; ApplyFilter(); }
+        if (_suppressGroupChange || GroupList.SelectedItem is not GroupItem g) return;
+        Pl.LastGroup = _s.NoHistory ? null : g.Name;
+        if (SearchBox.Text.Length > 0) SearchBox.Clear();
+        else ApplyFilter();
     }
 
     void SelectGroup(string name)
@@ -302,6 +462,7 @@ public partial class MainWindow : Window
 
     void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
     {
+        ClearSearch.Visibility = SearchBox.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         SearchHint.Visibility = SearchBox.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         ApplyFilter();
     }
@@ -316,6 +477,14 @@ public partial class MainWindow : Window
             : g == AllGroup ? _visible
             : _visible.Where(c => c.Group == g);
         _view = src.ToList();
+        UpdateStatus();
+        bool empty = _view.Count == 0 && _visible.Count > 0;
+        EmptyList.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+        ChannelList.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
+        EmptyTitle.Text = q.Length > 0 ? "Ничего не найдено" : "В избранном пока пусто";
+        EmptyHint.Text = q.Length > 0 ? "Попробуйте другое название канала." : "Нажмите звёздочку рядом с названием канала.";
+        EmptyAction.Content = q.Length > 0 ? "Сбросить поиск" : "Все каналы";
+        FsEmpty.Text = empty ? EmptyTitle.Text : "";
         ChannelList.ItemsSource = _view;
         FsChannels.ItemsSource = _view;
         FsGroup.Text = q.Length > 0 ? $"Поиск: {q}" : g;
@@ -354,8 +523,10 @@ public partial class MainWindow : Window
         {
             var sel = GroupList.SelectedItem as GroupItem;
             groups[0] = new GroupItem(FavGroup, _visible.Count(c => c.IsFavorite));
+            _suppressGroupChange = true;
             GroupList.Items.Refresh();
             GroupList.SelectedItem = sel?.Name == FavGroup ? groups[0] : sel;
+            _suppressGroupChange = false;
         }
         if ((GroupList.SelectedItem as GroupItem)?.Name == FavGroup) ApplyFilter();
     }
@@ -378,6 +549,7 @@ public partial class MainWindow : Window
         if (_current != null && _current != ch) { _previous = _current; _current.IsPlaying = false; }
         _current = ch;
         ch.IsPlaying = true;
+        UpdateIdlePanel();
         _archive = archive;
         _isFallback = fallback;
         _recovery.Reset();
@@ -392,7 +564,8 @@ public partial class MainWindow : Window
 
         Pl.LastChannel = _s.NoHistory ? null : ch.Key;
         UpdateControlsInfo();
-        _s.Save();
+        // При отключённой истории смена канала не меняет настройки.
+        if (!_s.NoHistory) _s.Save();
         ShowOsd();
     }
 
@@ -465,7 +638,7 @@ public partial class MainWindow : Window
 
     void Step(int delta)
     {
-        var list = _view.Count > 0 ? _view : _visible;
+        var list = _view;
         if (list.Count == 0) return;
         int i = _current == null ? -1 : list.IndexOf(_current);
         i = i < 0 ? (delta > 0 ? 0 : list.Count - 1) : ((i + delta) % list.Count + list.Count) % list.Count;
@@ -481,7 +654,7 @@ public partial class MainWindow : Window
         _numberBuffer = "";
         HideCenter();
         var ch = _visible.FirstOrDefault(c => c.Number == n);
-        if (ch == null) return;
+        if (ch == null) { ShowToast($"Канал {n} не найден"); return; }
         if (!_view.Contains(ch)) { SearchBox.Text = ""; SelectGroup(AllGroup); }
         ChannelList.SelectedItem = ch;
         ChannelList.ScrollIntoView(ch);
@@ -536,7 +709,8 @@ public partial class MainWindow : Window
             ControlVolumeText.Text = text;
             SideVolumeText.Text = text;
 
-            var icon = _muted || vol == 0 ? "🔇" : (vol < 50 ? "🔉" : "🔊");
+            var icon = _muted || vol == 0 ? "\uE74F" : (vol < 50 ? "\uE993" : "\uE995");
+            SideMuteBtn.ToolTip = ControlMuteBtn.ToolTip = _muted || vol == 0 ? "Включить звук" : "Выключить звук";
             ControlMuteBtn.Content = icon;
             SideMuteBtn.Content = icon;
             ControlVolumeSlider.Opacity = _muted ? 0.5 : 1.0;
@@ -551,6 +725,7 @@ public partial class MainWindow : Window
     void MuteBtn_Click(object sender, RoutedEventArgs e)
     {
         if (_player == null) return;
+        if (_s.Volume == 0) { ChangeVolume(5); return; }
         _muted = !_muted;
         _player.Mute = _muted;
         UpdateVolumeUi();
@@ -559,42 +734,57 @@ public partial class MainWindow : Window
 
     void SidebarToggle_Click(object sender, RoutedEventArgs e) => ToggleSidebar();
 
-    void ToggleSidebar() => SetSidebarVisible(!_sidebarVisible);
+    void ToggleSidebar()
+    {
+        if (_fullscreen) { ShowFsList(!_fsListShown); return; }
+        if (!ChannelsPanel.IsVisible && EpgPanel.IsVisible)
+        {
+            EpgPanel.Visibility = Visibility.Collapsed;
+            if (_sidebarVisible) return;
+        }
+        SetSidebarVisible(!_sidebarVisible);
+    }
 
     void SetSidebarVisible(bool visible, bool initial = false)
     {
-        _sidebarVisible = visible;
-        _s.SidebarVisible = visible;
+        _sidebarVisible = _s.SidebarVisible = visible;
         if (!initial) _s.Save();
-        if (GroupsPanel == null || ChannelsPanel == null || ShowSidebarBtn == null || ControlSidebarBtn == null)
-            return;
+        ArrangePanels();
+        if (!visible) Focus();
+    }
 
-        if (_fullscreen)
-        {
-            GroupsPanel.Visibility = Visibility.Collapsed;
-            ChannelsPanel.Visibility = Visibility.Collapsed;
-            ShowSidebarBtn.Visibility = Visibility.Collapsed;
-            return;
-        }
+    void ArrangePanels()
+    {
+        var width = LayoutRoot.ActualWidth;
+        bool guide = EpgPanel.Visibility == Visibility.Visible;
+        bool side = _sidebarVisible && !_fullscreen && (!guide || width >= 1120);
+        MinWidth = _sidebarVisible && !_fullscreen ? 800 : guide ? 640 : 320;
+        MinHeight = (_sidebarVisible && !_fullscreen) || guide ? 400 : 180;
+        EpgPanel.Width = Math.Clamp(width * 0.27, 300, 370);
+        double available = width - (guide ? EpgPanel.Width : 0);
+        GroupsPanel.Width = Math.Clamp(available * 0.18, 172, 210);
+        ChannelsPanel.Width = Math.Clamp(available * 0.31, 290, 380);
+        GroupsPanel.Visibility = ChannelsPanel.Visibility = side ? Visibility.Visible : Visibility.Collapsed;
+        ShowSidebarBtn.Visibility = !_fullscreen && !side ? Visibility.Visible : Visibility.Collapsed;
+        ControlSidebarBtn.Content = side ? "\uE76B" : "\uE700";
+        ControlSidebarBtn.ToolTip = side ? "Скрыть боковую панель" : "Показать каналы";
+        FullscreenBtn.Content = _fullscreen ? "\uE73F" : "\uE740";
+        FullscreenBtn.ToolTip = _fullscreen ? "Выйти из полного экрана" : "Полный экран";
+    }
 
-        var v = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
-        GroupsPanel.Visibility = v;
-        ChannelsPanel.Visibility = v;
-        ShowSidebarBtn.Visibility = _sidebarVisible ? Visibility.Collapsed : Visibility.Visible;
-        ControlSidebarBtn.Content = _sidebarVisible ? "◀" : "☰";
-        ControlSidebarBtn.ToolTip = _sidebarVisible ? "Скрыть боковую панель (B)" : "Показать боковую панель (B)";
-
-        if (_sidebarVisible)
-        {
-            MinWidth = 700;
-            MinHeight = 400;
-        }
-        else
-        {
-            MinWidth = 320;
-            MinHeight = 180;
-            Focus();
-        }
+    void ArrangeControls()
+    {
+        var width = Overlay.ActualWidth;
+        IdleIcon.Visibility = Overlay.ActualHeight >= 260 ? Visibility.Visible : Visibility.Collapsed;
+        IdleHint.Visibility = Overlay.ActualHeight >= 205 ? Visibility.Visible : Visibility.Collapsed;
+        if (Overlay.ActualHeight < 220) Osd.Visibility = Visibility.Collapsed;
+        ControlVolumeSlider.Visibility = ControlVolumeText.Visibility = width >= 460 ? Visibility.Visible : Visibility.Collapsed;
+        PinBtn.Visibility = width >= 350 ? Visibility.Visible : Visibility.Collapsed;
+        ControlEpgBtn.Visibility = width >= 295 ? Visibility.Visible : Visibility.Collapsed;
+        OsdLogoBox.Visibility = width >= 640 ? Visibility.Visible : Visibility.Collapsed;
+        OsdClockBox.Visibility = width >= 510 ? Visibility.Visible : Visibility.Collapsed;
+        OsdNext.Visibility = Overlay.ActualHeight >= 260 ? Visibility.Visible : Visibility.Collapsed;
+        FsList.Width = Math.Clamp(width - 24, 0, 540);
     }
 
     void PinBtn_Click(object sender, RoutedEventArgs e) => ToggleAlwaysOnTop();
@@ -619,6 +809,7 @@ public partial class MainWindow : Window
 
     void ShowControls()
     {
+        if (_fsListShown || _current == null) return;
         if (PlayerControls.Visibility != Visibility.Visible)
         {
             PlayerControls.Visibility = Visibility.Visible;
@@ -661,8 +852,9 @@ public partial class MainWindow : Window
 
     void PlayPauseBtn_Click(object sender, RoutedEventArgs e)
     {
-        if (_player == null) return;
-        _player.Pause();
+        if (_player == null || _current == null) return;
+        if (_recovery.CanReselect) Play(_current, _archive);
+        else _player.Pause();
         UpdatePlayPauseBtn();
     }
 
@@ -670,7 +862,8 @@ public partial class MainWindow : Window
     {
         if (PlayPauseBtn == null) return;
         bool playing = _player?.IsPlaying ?? false;
-        PlayPauseBtn.Content = playing ? "⏸" : "▶";
+        PlayPauseBtn.IsEnabled = _current != null;
+        PlayPauseBtn.Content = playing ? "\uE769" : "\uE768";
         PlayPauseBtn.ToolTip = playing ? "Пауза (Пробел)" : "Воспроизведение (Пробел)";
     }
 
@@ -729,8 +922,8 @@ public partial class MainWindow : Window
         VideoMenu.Items.Clear();
         AddTrackItems(subtitles: false);
         AddTrackItems(subtitles: true);
-        VideoMenu.Items.Add(new Separator());
-        AddMenuItem(_sidebarVisible ? "Скрыть боковую панель" : "Показать боковую панель", ToggleSidebar);
+        if (VideoMenu.Items.Count > 0) VideoMenu.Items.Add(new Separator());
+        AddMenuItem(ChannelsPanel.IsVisible ? "Скрыть боковую панель" : "Показать боковую панель", ToggleSidebar);
         AddMenuItem((_s.AlwaysOnTop ? "✓  " : "     ") + "Поверх остальных окон", ToggleAlwaysOnTop);
         VideoMenu.Items.Add(new Separator());
         AddMenuItem("Программа передач", () => ShowEpg(_current));
@@ -762,7 +955,7 @@ public partial class MainWindow : Window
 
     void ShowOsd()
     {
-        if (_current == null) return;
+        if (_current == null || Overlay.ActualHeight < 220) return;
         FillOsd();
         Osd.Visibility = Visibility.Visible;
         _osdTimer.Stop();
@@ -815,7 +1008,12 @@ public partial class MainWindow : Window
 
     void ShowEpg(Channel? ch)
     {
-        if (ch == null) return;
+        if (ch == null || !_visible.Contains(ch))
+        {
+            ShowToast("Сначала выберите канал");
+            return;
+        }
+        ShowFsList(false);
         _epgChannel = ch;
         EpgTitle.Text = ch.Name;
         EpgSub.Text = ch.HasArchive ? $"Архив: {ch.ArchiveDays} дн. · двойной щелчок или Enter — смотреть" : "Без архива";
@@ -830,7 +1028,7 @@ public partial class MainWindow : Window
         if (items.Count == 0)
         {
             EpgList.ItemsSource = null;
-            EpgSub.Text = ch.Programmes == null ? "Программа ещё не загружена" : "Нет программы для этого канала";
+            EpgSub.Text = _epgMessage ?? "Нет программы для этого канала";
             return;
         }
         var view = new ListCollectionView(items);
@@ -841,6 +1039,7 @@ public partial class MainWindow : Window
         EpgList.SelectedItem = cur;
         Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
         {
+            if (_closing || EpgList.ItemsSource != view) return;
             EpgList.ScrollIntoView(items[^1]);
             EpgList.ScrollIntoView(cur);
         });
@@ -850,10 +1049,14 @@ public partial class MainWindow : Window
 
     void PlayEpgItem(EpgItem? item)
     {
-        if (item == null) return;
-        if (item.IsNow) Play(item.Channel);
-        else if (item.CanPlay) Play(item.Channel, item.Programme);
-        else ShowCenter("Эта передача ещё не вышла");
+        if (item == null || !_visible.Contains(item.Channel)) return;
+        var entry = new EpgItem(item.Channel, item.Programme, DateTime.Now);
+        if (entry.IsNow) Play(entry.Channel);
+        else if (entry.CanPlay) Play(entry.Channel, entry.Programme);
+        else { ShowToast(entry.IsPast ? "Запись недоступна в архиве" : "Эта передача ещё не вышла"); return; }
+        if (!ChannelsPanel.IsVisible) EpgPanel.Visibility = Visibility.Collapsed;
+        if (_view.Contains(entry.Channel)) ChannelList.SelectedItem = entry.Channel;
+        Focus();
     }
 
     // ---------- Полноэкранный режим ----------
@@ -862,10 +1065,6 @@ public partial class MainWindow : Window
     {
         _fullscreen = !_fullscreen;
         ShowFsList(false);
-        var panels = (_fullscreen || !_sidebarVisible) ? Visibility.Collapsed : Visibility.Visible;
-        ShowSidebarBtn.Visibility = (!_fullscreen && !_sidebarVisible) ? Visibility.Visible : Visibility.Collapsed;
-        GroupsPanel.Visibility = panels;
-        ChannelsPanel.Visibility = panels;
         if (_fullscreen)
         {
             EpgPanel.Visibility = Visibility.Collapsed;
@@ -879,9 +1078,8 @@ public partial class MainWindow : Window
             WindowStyle = WindowStyle.SingleBorderWindow;
             WindowState = _prevState;
             Topmost = _s.AlwaysOnTop;
-            MinWidth = _sidebarVisible ? 700 : 320;
-            MinHeight = _sidebarVisible ? 400 : 180;
         }
+        ArrangePanels();
         ShowCursor();
         Activate();
     }
@@ -889,6 +1087,11 @@ public partial class MainWindow : Window
     /// <summary>Список каналов поверх видео. Фокус остаётся в главном окне — клавиши разбирает OnFsListKey.</summary>
     void ShowFsList(bool show)
     {
+        if (show)
+        {
+            EpgPanel.Visibility = Visibility.Collapsed;
+            PlayerControls.Visibility = Osd.Visibility = Visibility.Collapsed;
+        }
         _fsListShown = show;
         FsList.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
         if (!show) return;
@@ -960,8 +1163,9 @@ public partial class MainWindow : Window
         Activate();
         if (e.OriginalSource != Overlay && e.OriginalSource is DependencyObject d)
         {
-            if (PlayerControls.IsAncestorOf(d) || ShowSidebarBtn.IsAncestorOf(d)) return;
+            if (PlayerControls.IsAncestorOf(d) || ShowSidebarBtn.IsAncestorOf(d) || IdleAction.IsAncestorOf(d) || FsList.IsAncestorOf(d)) return;
         }
+        if (SearchBox.IsKeyboardFocusWithin) Focus();
         if (e.ClickCount == 2) ToggleFullscreen();
         else if (_fsListShown) ShowFsList(false);
         else ShowOsd();
@@ -982,7 +1186,7 @@ public partial class MainWindow : Window
     {
         Overlay.Cursor = null;
         _cursorTimer.Stop();
-        if (_fullscreen) _cursorTimer.Start();
+        if (_fullscreen && !_fsListShown && !PlayerControls.IsMouseOver) _cursorTimer.Start();
     }
 
     void Overlay_MouseWheel(object sender, MouseWheelEventArgs e) => ChangeVolume(e.Delta > 0 ? 5 : -5);
@@ -994,7 +1198,16 @@ public partial class MainWindow : Window
         if (SearchBox.IsKeyboardFocusWithin)
         {
             if (e.Key == Key.Escape) { SearchBox.Text = ""; FocusList(ChannelList); e.Handled = true; }
-            else if (e.Key is Key.Down or Key.Enter) { FocusList(ChannelList); e.Handled = true; }
+            else if (e.Key is Key.Down or Key.Enter)
+            {
+                if (_view.Count > 0)
+                {
+                    FocusList(ChannelList);
+                    if (e.Key == Key.Enter && ChannelList.SelectedItem is Channel ch &&
+                        (ch != _current || _archive != null || _recovery.CanReselect)) Play(ch);
+                }
+                e.Handled = true;
+            }
             return;
         }
 
@@ -1007,7 +1220,7 @@ public partial class MainWindow : Window
         bool inChannels = ChannelList.IsKeyboardFocusWithin;
         bool inGroups = GroupList.IsKeyboardFocusWithin;
         bool inEpg = EpgList.IsKeyboardFocusWithin;
-        bool listsHidden = (_fullscreen || !_sidebarVisible) && !_fsListShown;
+        bool listsHidden = !ChannelsPanel.IsVisible && !_fsListShown && !inEpg;
         bool plain = Keyboard.Modifiers == ModifierKeys.None;
         e.Handled = true;
 
@@ -1015,11 +1228,15 @@ public partial class MainWindow : Window
         switch (e.Key)
         {
             case Key.Escape when plain:
-                if (EpgPanel.Visibility == Visibility.Visible && inEpg) { EpgPanel.Visibility = Visibility.Collapsed; FocusList(ChannelList); }
+                if (EpgPanel.IsVisible)
+                {
+                    EpgPanel.Visibility = Visibility.Collapsed;
+                    if (ChannelsPanel.IsVisible) FocusList(ChannelList);
+                    else Focus();
+                }
                 else if (_archive != null && _current != null) Play(_current);
                 else if (_fullscreen) ToggleFullscreen();
                 else if (!_sidebarVisible) SetSidebarVisible(true);
-                else if (EpgPanel.Visibility == Visibility.Visible) EpgPanel.Visibility = Visibility.Collapsed;
                 break;
             case Key.Up when plain && listsHidden:
                 Step(-1);
@@ -1073,9 +1290,7 @@ public partial class MainWindow : Window
             case "sidebar": ToggleSidebar(); break;
             case "alwaysOnTop": ToggleAlwaysOnTop(); break;
             case "search":
-                if (_fullscreen) ToggleFullscreen();
-                SearchBox.Focus();
-                SearchBox.SelectAll();
+                FocusSearch();
                 break;
             case "favorite":
                 if ((inChannels ? ChannelList.SelectedItem as Channel : _current) is { } ch) ToggleFavorite(ch);
@@ -1094,10 +1309,8 @@ public partial class MainWindow : Window
                     Play(p);
                 }
                 break;
-            case "pause": _player?.Pause(); UpdatePlayPauseBtn(); break;
-            case "mute":
-                if (_player != null) { _muted = !_muted; _player.Mute = _muted; UpdateVolumeUi(); ShowToast(_muted ? "🔇 Без звука" : $"🔊 {_s.Volume}%"); }
-                break;
+            case "pause": PlayPauseBtn_Click(this, new RoutedEventArgs()); break;
+            case "mute": MuteBtn_Click(this, new RoutedEventArgs()); break;
             case "audioTrack": CycleTrack(subtitles: false); break;
             case "subtitles": CycleTrack(subtitles: true); break;
             case "volumeUp": ChangeVolume(5); break;
@@ -1116,7 +1329,7 @@ public partial class MainWindow : Window
 
     // ---------- Настройки ----------
 
-    async void Reload_Click(object sender, RoutedEventArgs e) => await LoadAllAsync(autoplay: false);
+    async void Reload_Click(object sender, RoutedEventArgs e) => await LoadAllAsync(autoplay: false, forceRefresh: true);
 
     void Update_Click(object sender, RoutedEventArgs e)
     {
@@ -1126,7 +1339,7 @@ public partial class MainWindow : Window
     async Task CheckForUpdateAsync()
     {
         var res = await Updater.CheckAsync(_http);
-        if (res.Available is { } rel)
+        if (!_closing && res.Available is { } rel)
         {
             _availableUpdate = rel;
             UpdateButton.Content = $"⬆  Обновить до {rel.Version}";
@@ -1137,12 +1350,24 @@ public partial class MainWindow : Window
     async void Settings_Click(object sender, RoutedEventArgs e)
     {
         var before = _s.Active;
+        var url = before?.Url;
+        var epg = before?.EpgUrl;
+        var agent = _s.UserAgent;
+        var hidden = before?.HiddenGroups;
         if (!OpenSettings()) return;
         Topmost = _s.AlwaysOnTop;
         UpdatePinBtn();
         UpdatePlaylistButton();
-        if (_s.Active != before) await OpenActivePlaylistAsync();
-        else await LoadAllAsync(autoplay: false);
+        if (_player == null) return; // Инициализация сама загрузит активный источник.
+        if (_s.Active != before || Pl.Url != url) { await OpenActivePlaylistAsync(); return; }
+        if (hidden != null && !hidden.SetEquals(Pl.HiddenGroups))
+        {
+            _showHidden = false;
+            RebuildGroups();
+            SetStatus($"Каналов: {_visible.Count}");
+        }
+        if (epg != Pl.EpgUrl || agent != _s.UserAgent || _all.Count == 0)
+            await LoadAllAsync(autoplay: false, forceRefresh: agent != _s.UserAgent);
     }
 
     // ---------- Плейлисты ----------
@@ -1174,27 +1399,38 @@ public partial class MainWindow : Window
         PlaylistMenu.IsOpen = true;
     }
 
-    /// <summary>Переход на другой плейлист: всё, что относилось к прежнему, сбрасывается.</summary>
-    async Task OpenActivePlaylistAsync()
+    void StopPlayback()
     {
-        _loadCts?.Cancel();
-        var playlist = Pl;
         if (_current != null) _current.IsPlaying = false;
-        _current = _previous = _epgChannel = null;
+        _current = null;
         _archive = null;
-        _showHidden = false;
         _recovery.Reset();
-        if (_player != null) { var p = _player; await p.StopAsync(); }
-        if (_closing || playlist != Pl) return;
+        KeepAwake.Set(false);
+        if (_player != null) _ = _player.StopAsync();
         HideCenter();
-        Osd.Visibility = Visibility.Collapsed;
-        EpgPanel.Visibility = Visibility.Collapsed;
-        SearchBox.Text = "";
-        GroupList.ItemsSource = null;
-        _all = new();
+        Osd.Visibility = PlayerControls.Visibility = Visibility.Collapsed;
         UpdateControlsInfo();
         UpdatePlayPauseBtn();
-        await LoadAllAsync(autoplay: true);
+        UpdateIdlePanel();
+    }
+
+    // Очищаем оба списка до любого await. Остановка VLC и следующий запуск идут через одну очередь.
+    Task OpenActivePlaylistAsync()
+    {
+        _loadCts?.Cancel();
+        _numberTimer.Stop();
+        _numberBuffer = "";
+        _previous = _epgChannel = null;
+        _showHidden = false;
+        StopPlayback();
+        ShowFsList(false);
+        EpgPanel.Visibility = Visibility.Collapsed;
+        EpgList.ItemsSource = null;
+        GroupList.ItemsSource = null;
+        _all = _visible = new();
+        SearchBox.Clear();
+        ApplyFilter();
+        return LoadAllAsync(autoplay: true);
     }
 
     bool OpenSettings()

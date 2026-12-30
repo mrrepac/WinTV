@@ -67,7 +67,15 @@ public partial class SettingsWindow : Window
         foreach (var a in Hotkeys.Actions) _hotkeys[a.Id] = Hotkeys.For(s, a);
         BuildHotkeyRows();
         BuildGroupChecks(groups);
-        VersionText.Text = $"WinTV {Updater.CurrentVersion}";
+        VersionText.Text = $"WinTV {Updater.CurrentVersion}" + (Settings.IsPreview ? " Preview" : "");
+        CheckUpdateBtn.Visibility = Settings.IsPreview ? Visibility.Collapsed : Visibility.Visible;
+        if (active == null) Loaded += (_, _) => PlaylistBox.Focus();
+        Sections.SelectionChanged += (_, e) =>
+        {
+            if (e.Source != Sections || _capturing == null) return;
+            _capturing = null;
+            RefreshSlots();
+        };
     }
 
     // ---------- Плейлисты ----------
@@ -126,28 +134,38 @@ public partial class SettingsWindow : Window
     {
         if (_drafts.Count == 0)
         {
+            Sections.SelectedIndex = 0;
             MessageBox.Show(this, "Добавьте хотя бы один плейлист.", "WinTV");
             return false;
         }
         foreach (var d in _drafts)
-            if (!Uri.TryCreate(d.Url.Trim(), UriKind.Absolute, out _))
-            {
-                PlaylistList.SelectedItem = d;
-                MessageBox.Show(this, "Укажите корректную ссылку на плейлист.", "WinTV");
-                PlaylistBox.Focus();
-                return false;
-            }
+        {
+            bool validPlaylist = PlaylistLoader.IsWebUrl(d.Url.Trim());
+            if (validPlaylist && (string.IsNullOrWhiteSpace(d.EpgUrl) || PlaylistLoader.IsWebUrl(d.EpgUrl.Trim()))) continue;
+            Sections.SelectedIndex = 0;
+            PlaylistList.SelectedItem = d;
+            var field = validPlaylist ? EpgBox : PlaylistBox;
+            MessageBox.Show(this, validPlaylist
+                ? "Укажите HTTP- или HTTPS-ссылку на программу передач или оставьте поле пустым."
+                : "Укажите HTTP- или HTTPS-ссылку на плейлист.", "WinTV");
+            field.Focus();
+            field.SelectAll();
+            return false;
+        }
 
         var old = _s.Playlists.ToDictionary(p => p.Id);
         _s.Playlists = _drafts.Select((d, i) =>
         {
             var p = old.GetValueOrDefault(d.Id) ?? new Playlist { Id = d.Id };
+            // У изменённого источника свой кэш. Старый адрес может быть ещё в процессе загрузки.
+            if (p.Url.Length > 0 && p.Url != d.Url.Trim()) p.Id = new Playlist().Id;
             p.Name = d.Name.Trim().Length > 0 ? d.Name.Trim() : $"Плейлист {i + 1}";
             p.Url = d.Url.Trim();
             p.EpgUrl = d.EpgUrl.Trim();
             return p;
         }).ToList();
-        _s.ActivePlaylist = (_drafts.FirstOrDefault(d => d.IsActive) ?? _drafts[0]).Id;
+        var activeIndex = Math.Max(0, _drafts.FindIndex(d => d.IsActive));
+        _s.ActivePlaylist = _s.Playlists[activeIndex].Id;
         foreach (var removed in old.Values.Where(p => !_s.Playlists.Contains(p)))
             try { File.Delete(removed.CacheFile); } catch { }
         return true;
@@ -295,9 +313,17 @@ public partial class SettingsWindow : Window
 
     void Ok_Click(object sender, RoutedEventArgs e)
     {
+        if (!int.TryParse(CacheBox.Text, out var ms) || ms is < 100 or > 20000)
+        {
+            Sections.SelectedIndex = 1;
+            MessageBox.Show(this, "Укажите размер буфера от 100 до 20 000 мс.", "WinTV");
+            CacheBox.Focus();
+            CacheBox.SelectAll();
+            return;
+        }
         if (!SavePlaylists()) return;
         _s.UserAgent = UaBox.Text.Trim();
-        _s.NetworkCaching = int.TryParse(CacheBox.Text, out var ms) ? Math.Clamp(ms, 100, 20000) : 1500;
+        _s.NetworkCaching = ms;
         var mode = ModeFlussonic.IsChecked == true ? "flussonic" : ModeAppend.IsChecked == true ? "append" : "auto";
         if (mode != _s.CatchupMode) _s.CatchupDetected = null;
         _s.CatchupMode = mode;
@@ -316,6 +342,7 @@ public partial class SettingsWindow : Window
         UpdateStatusText.Text = "Проверка обновлений…";
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
         var res = await Updater.CheckAsync(http);
+        if (!IsLoaded) return;
         CheckUpdateBtn.IsEnabled = true;
 
         if (res.Error != null)

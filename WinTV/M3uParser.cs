@@ -26,11 +26,16 @@ public static partial class M3uParser
             }
             else if (line.StartsWith("#EXTINF", StringComparison.OrdinalIgnoreCase))
             {
-                var a = Attrs(line);
-                // Имя канала — после первой запятой, идущей за последним атрибутом.
-                int q = line.LastIndexOf('"');
-                int c = line.IndexOf(',', Math.Max(q, 0));
-                var name = c >= 0 ? line[(c + 1)..].Trim() : "";
+                // Запятые внутри атрибутов и кавычки в самом названии допустимы.
+                bool quoted = false;
+                int c = 0;
+                for (; c < line.Length; c++)
+                {
+                    if (line[c] == '"') quoted = !quoted;
+                    if (!quoted && line[c] == ',') break;
+                }
+                var a = Attrs(line[..c]);
+                var name = c < line.Length ? line[(c + 1)..].Trim() : "";
                 var tvgName = a.GetValueOrDefault("tvg-name") ?? "";
                 cur = new Channel
                 {
@@ -71,5 +76,5 @@ public static partial class M3uParser
         return d;
     }
 
-    static int ParseInt(string? s) => int.TryParse(s, out var v) ? v : 0;
+    static int ParseInt(string? s) => int.TryParse(s, out var v) && v is > 0 and <= 3650 ? v : 0;
 }

@@ -5,6 +5,7 @@ using WinTV.Setup;
 
 var root = Path.Combine(Path.GetTempPath(), "WinTV_Tests_" + Guid.NewGuid().ToString("N"));
 Directory.CreateDirectory(root);
+AppContext.SetData("WinTV.DataDirectory", root);
 const string valid = "#EXTM3U\n#EXTINF:-1,Test\nhttps://example.test/live\n";
 int passed = 0;
 void Check(bool condition, string name)
@@ -15,6 +16,16 @@ void Check(bool condition, string name)
 }
 try
 {
+    Check(Settings.Dir == root, "Isolated settings and log directory");
+    Check(PlaylistLoader.IsWebUrl("https://example.test/list?key=abc")
+        && !PlaylistLoader.IsWebUrl("ftp://example.test/list") && !PlaylistLoader.IsWebUrl(@"C:\bad.m3u"),
+        "Playlist and guide inputs match supported HTTP transports");
+    var quoted = PlaylistLoader.ParseValid("""
+        #EXTM3U
+        #EXTINF:-1 tvg-name="Test, HD" group-title="One, Two",Кино "Плюс", HD
+        https://example.test/stream
+        """).Channels.Single();
+    Check(quoted.Name == "Кино \"Плюс\", HD" && quoted.Group == "One, Two", "Quoted channel titles and commas in M3U metadata");
     var recovery = new StreamRecovery();
     recovery.Begin(0);
     recovery.Buffering(false, 19_000);
@@ -45,7 +56,7 @@ try
     recovery.Playing(57_000);
     recovery.Pause(58_000);
     recovery.Buffering(false, 60_000);
-    Check(!recovery.LoadExpired(100_000), "Paused channel does not time out");
+    Check(recovery.IsPaused && !recovery.LoadExpired(100_000), "Paused channel does not time out");
 
     var commands = new PlayerCommandQueue(TimeSpan.FromSeconds(5));
     using var releaseFirst = new ManualResetEventSlim();
@@ -90,7 +101,33 @@ try
     var cache = Path.Combine(root, "playlist.m3u");
     File.WriteAllText(cache, valid);
     using var html = new HttpClient(new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("<html>error</html>") })));
-    var result = await PlaylistLoader.LoadAsync("https://example.test/list", cache, html, default);
+    const string playlistUrl = "https://example.test/list";
+    int requests = 0;
+    using var provider = new HttpClient(new Handler((_, _) =>
+    {
+        requests++;
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(valid) });
+    }));
+    var savedTime = File.GetLastWriteTimeUtc(cache);
+    var result = await PlaylistLoader.LoadAsync(playlistUrl, cache, provider, default);
+    Check(result.Channels.Count == 1 && result.Warning == null && requests == 0 && File.GetLastWriteTimeUtc(cache) == savedTime,
+        "Fresh playlist opens without HTTP or rewriting the cache");
+    await PlaylistLoader.LoadAsync(playlistUrl, cache, provider, default, forceRefresh: true);
+    Check(requests == 1, "Manual refresh bypasses a fresh playlist");
+    File.SetLastWriteTimeUtc(cache, DateTime.UtcNow.AddHours(-7));
+    List<Channel>? early = null;
+    result = await PlaylistLoader.LoadAsync(playlistUrl, cache, provider, default, showStale: list =>
+    {
+        Check(requests == 1 && list.Count == 1, "Expired playlist is visible before the request");
+        early = list;
+    });
+    Check(requests == 2 && result.Channels == early, "Unchanged refresh keeps cached channel objects");
+    await PlaylistLoader.LoadAsync(playlistUrl, cache, provider, default);
+    Check(requests == 2, "Refreshed playlist reused on next startup");
+    File.WriteAllText(cache, "broken");
+    result = await PlaylistLoader.LoadAsync(playlistUrl, cache, provider, default);
+    Check(requests == 3 && File.ReadAllText(cache) == valid, "Malformed fresh playlist is recovered from server");
+    result = await PlaylistLoader.LoadAsync(playlistUrl, cache, html, default, forceRefresh: true);
     Check(result.Channels.Count == 1 && result.Warning != null && File.ReadAllText(cache) == valid, "HTTP 200 HTML preserves valid cache");
 
     var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -100,7 +137,7 @@ try
         return new HttpResponseMessage(HttpStatusCode.OK);
     }));
     using var cts = new CancellationTokenSource();
-    var pending = PlaylistLoader.LoadAsync("https://example.test/list", cache, slow, cts.Token);
+    var pending = PlaylistLoader.LoadAsync(playlistUrl, cache, slow, cts.Token, forceRefresh: true);
     await started.Task;
     cts.Cancel();
     bool cancelled = false;
@@ -118,6 +155,9 @@ try
     using var epgGood = new HttpClient(new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(xml) })));
     var epgFile = await Epg.EnsureFileAsync(epgUrl, epgGood, default, root);
     Check(File.ReadAllText(epgFile) == xml, "Valid XMLTV is cached");
+    int beforeGuide = requests;
+    await Epg.EnsureFileAsync(epgUrl, provider, default, root);
+    Check(requests == beforeGuide && Epg.IsFresh(epgFile), "Fresh XMLTV opens without HTTP");
     var oldTime = DateTime.Now.AddDays(-1);
     File.SetLastWriteTime(epgFile, oldTime);
     await Epg.EnsureFileAsync(epgUrl, html, default, root);
@@ -136,6 +176,25 @@ try
     var gzFile = await Epg.EnsureFileAsync(epgUrl + "-gzip", gzHttp, default, root);
     Check(File.ReadAllBytes(gzFile).SequenceEqual(gzBytes.ToArray()), "Gzip XMLTV is validated and cached");
 
+    var now = DateTime.UtcNow;
+    string time(int minutes) => now.AddMinutes(minutes).ToString("yyyyMMddHHmmss");
+    var schedule = Path.Combine(root, "programmes.xml");
+    File.WriteAllText(schedule, $"""
+        <tv>
+          <programme channel="a" start="{time(-5)} +9999" stop="{time(5)} +0000"><title>Bad timezone</title></programme>
+          <programme channel="a" start="{time(3)} +0000" stop="{time(1)} +0000"><title>Backwards</title></programme>
+          <programme channel="a" start="{time(-2)} +0000" stop="{time(2)} +0000"><title>Current</title></programme>
+          <programme channel="a" start="{time(2)} +0000" stop="{time(4)} +0000"><title>Next</title></programme>
+        </tv>
+        """);
+    var channel = new Channel { TvgId = "a" };
+    channel.Programmes = Epg.Load(schedule, [channel])[channel];
+    channel.UpdateNow(now.ToLocalTime());
+    Check(channel.Programmes.Count == 2 && channel.Now?.Title == "Current" && channel.Next?.Title == "Next",
+        "Bad timezone and reversed programme do not discard valid XMLTV entries");
+    bool cancelledGuide = false;
+    try { Epg.Load(schedule, [channel], cts.Token); } catch (OperationCanceledException) { cancelledGuide = true; }
+    Check(cancelledGuide, "Cancelled guide parsing stops");
     var target = Path.Combine(root, "install");
     Directory.CreateDirectory(target);
     File.WriteAllText(Path.Combine(target, "WinTV.exe"), "old");

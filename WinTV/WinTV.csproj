@@ -7,7 +7,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>Assets\wintv.ico</ApplicationIcon>
-    <Version>1.1.3</Version>
+    <Version>1.1.4</Version>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(WinTVPreview)' == 'true'">
+    <Version>1.1.4-preview.2</Version>
+    <DefineConstants>$(DefineConstants);WINTV_PREVIEW</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

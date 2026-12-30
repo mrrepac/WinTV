@@ -6,7 +6,7 @@
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource Bg}" Foreground="{StaticResource Text}"
         FontFamily="Segoe UI" FontSize="13">
-    <Grid>
+    <Grid x:Name="LayoutRoot">
         <Grid.ColumnDefinitions>
             <ColumnDefinition Width="Auto"/>
             <ColumnDefinition Width="Auto"/>
@@ -34,7 +34,7 @@
                         <ColumnDefinition/>
                         <ColumnDefinition Width="38"/>
                     </Grid.ColumnDefinitions>
-                    <Button x:Name="SideMuteBtn" Content="🔊" Padding="4,2" Background="Transparent"
+                    <Button x:Name="SideMuteBtn" Style="{StaticResource IconButton}" Content="&#xE995;" Padding="4,2" Background="Transparent"
                             Click="MuteBtn_Click" ToolTip="Без звука (M)"/>
                     <Slider x:Name="SideVolumeSlider" Grid.Column="1" VerticalAlignment="Center" Margin="6,0"
                             Minimum="0" Maximum="150" Value="80" IsMoveToPointEnabled="True"
@@ -44,8 +44,8 @@
                 </Grid>
                 <Button x:Name="UpdateButton" Content="⬆  Доступно обновление" Background="{StaticResource Accent}"
                         HorizontalContentAlignment="Left" Click="Update_Click" Margin="0,0,0,6" Visibility="Collapsed"/>
-                <Button Content="⟳  Обновить" HorizontalContentAlignment="Left" Click="Reload_Click" Margin="0,0,0,6"/>
-                <Button Content="⚙  Настройки" HorizontalContentAlignment="Left" Click="Settings_Click"/>
+                <Button Content="Обновить плейлист" ToolTip="Обновить плейлист (F5)" HorizontalContentAlignment="Left" Click="Reload_Click" Margin="0,0,0,6"/>
+                <Button Content="Настройки" ToolTip="Настройки (Ctrl+,)" HorizontalContentAlignment="Left" Click="Settings_Click"/>
             </StackPanel>
             <ListBox x:Name="GroupList" SelectionChanged="GroupList_SelectionChanged">
                 <ListBox.ItemTemplate>
@@ -67,63 +67,73 @@
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
-                <TextBox x:Name="SearchBox" TextChanged="SearchBox_TextChanged"/>
-                <TextBlock x:Name="SearchHint" Text="Поиск канала (Ctrl+F)" Foreground="{StaticResource Muted}" Margin="11,0,0,0"
+                <TextBox x:Name="SearchBox" Padding="9,6,30,6" AutomationProperties.Name="Поиск канала" TextChanged="SearchBox_TextChanged"/>
+                <TextBlock x:Name="SearchHint" Text="Поиск канала (Ctrl+F)" TextTrimming="CharacterEllipsis" Foreground="{StaticResource Muted}" Margin="11,0,0,0"
                            VerticalAlignment="Center" IsHitTestVisible="False"/>
-                <Button Grid.Column="1" Content="📅" Margin="6,0,0,0" ToolTip="Программа передач (G)" Click="EpgButton_Click"/>
-                <Button Grid.Column="2" Content="◀" Margin="6,0,0,0" ToolTip="Скрыть боковую панель (B)" Click="SidebarToggle_Click"/>
+                <Button x:Name="ClearSearch" HorizontalAlignment="Right" Visibility="Collapsed"
+                        Content="&#xE711;" Background="Transparent" Style="{StaticResource IconButton}"
+                        ToolTip="Очистить поиск" Click="ClearSearch_Click"/>
+                <Button Grid.Column="1" Style="{StaticResource IconButton}" Content="&#xE787;" Margin="6,0,0,0" ToolTip="Программа передач (G)" Click="EpgButton_Click"/>
+                <Button Grid.Column="2" Style="{StaticResource IconButton}" Content="&#xE76B;" Margin="6,0,0,0" ToolTip="Скрыть боковую панель (B)" Click="SidebarToggle_Click"/>
             </Grid>
-            <TextBlock x:Name="StatusText" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}"
+            <TextBlock x:Name="StatusText" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" DockPanel.Dock="Bottom" Foreground="{StaticResource Muted}"
                        Margin="14,6,14,10" TextTrimming="CharacterEllipsis"/>
-            <ListBox x:Name="ChannelList"
-                     PreviewMouseLeftButtonUp="ChannelList_PreviewMouseLeftButtonUp">
-                <ListBox.ContextMenu>
-                    <ContextMenu>
-                        <MenuItem Header="Избранное (добавить / убрать)" Click="FavMenu_Click"/>
-                        <MenuItem Header="Программа передач" Click="EpgMenu_Click"/>
-                    </ContextMenu>
-                </ListBox.ContextMenu>
-                <ListBox.ItemTemplate>
-                    <DataTemplate>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="36"/>
-                                <ColumnDefinition Width="54"/>
-                                <ColumnDefinition/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBlock Text="{Binding Number}" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
-                            <Border Grid.Column="1" Width="46" Height="30" CornerRadius="4" Background="#1A1E25">
-                                <Image Source="{Binding LogoImage}"
-                                       Stretch="Uniform" Margin="2" RenderOptions.BitmapScalingMode="HighQuality"/>
-                            </Border>
-                            <StackPanel Grid.Column="2" Margin="8,0,4,0" VerticalAlignment="Center">
-                                <TextBlock x:Name="NameText" Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                <TextBlock Text="{Binding NowTitle}" Foreground="{StaticResource Muted}" FontSize="12"
-                                           TextTrimming="CharacterEllipsis" Margin="0,1,0,3"
-                                           Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
-                                <ProgressBar Style="{StaticResource ThinProgress}" Value="{Binding NowProgress, Mode=OneWay}"
-                                             Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
-                            </StackPanel>
-                            <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                                <TextBlock Text="⟲" Foreground="{StaticResource Muted}" ToolTip="Есть архив" Margin="0,0,6,0"
-                                           Visibility="{Binding HasArchive, Converter={StaticResource BoolVis}}"/>
-                                <TextBlock x:Name="Star" Tag="fav" Text="☆" FontSize="15" Foreground="#4A5160"
-                                           Cursor="Hand" ToolTip="Избранное" Background="Transparent"/>
-                            </StackPanel>
-                        </Grid>
-                        <DataTemplate.Triggers>
-                            <DataTrigger Binding="{Binding IsFavorite}" Value="True">
-                                <Setter TargetName="Star" Property="Text" Value="★"/>
-                                <Setter TargetName="Star" Property="Foreground" Value="#F5B83D"/>
-                            </DataTrigger>
-                            <DataTrigger Binding="{Binding IsPlaying}" Value="True">
-                                <Setter TargetName="NameText" Property="Foreground" Value="{StaticResource Accent}"/>
-                            </DataTrigger>
-                        </DataTemplate.Triggers>
-                    </DataTemplate>
-                </ListBox.ItemTemplate>
-            </ListBox>
+            <Grid>
+                <StackPanel x:Name="EmptyList" VerticalAlignment="Center" Visibility="Collapsed" Margin="18">
+                    <TextBlock x:Name="EmptyTitle" TextAlignment="Center" FontWeight="SemiBold" FontSize="16" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="EmptyHint" TextAlignment="Center" Foreground="{StaticResource Muted}"
+                               Margin="0,6,0,12" TextWrapping="Wrap"/>
+                    <Button x:Name="EmptyAction" HorizontalAlignment="Center" Click="EmptyAction_Click"/>
+                </StackPanel>
+                <ListBox x:Name="ChannelList"
+                         PreviewMouseLeftButtonUp="ChannelList_PreviewMouseLeftButtonUp">
+                    <ListBox.ContextMenu>
+                        <ContextMenu>
+                            <MenuItem Header="Избранное (добавить / убрать)" Click="FavMenu_Click"/>
+                            <MenuItem Header="Программа передач" Click="EpgMenu_Click"/>
+                        </ContextMenu>
+                    </ListBox.ContextMenu>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="34"/>
+                                    <ColumnDefinition Width="48"/>
+                                    <ColumnDefinition/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding Number}" Foreground="{StaticResource Muted}" VerticalAlignment="Center"/>
+                                <Border Grid.Column="1" Width="46" Height="30" CornerRadius="4" Background="#1A1E25">
+                                    <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource ChannelBadge}"/>
+                                </Border>
+                                <StackPanel Grid.Column="2" Margin="8,0,4,0" VerticalAlignment="Center">
+                                    <TextBlock x:Name="NameText" Text="{Binding Name}" ToolTip="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding NowTitle}" Foreground="{StaticResource Muted}" FontSize="12"
+                                               TextTrimming="CharacterEllipsis" Margin="0,1,0,3"
+                                               Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
+                                    <ProgressBar Style="{StaticResource ThinProgress}" Value="{Binding NowProgress, Mode=OneWay}"
+                                                 Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="⟲" Foreground="{StaticResource Muted}" ToolTip="Есть архив" Margin="0,0,6,0"
+                                               Visibility="{Binding HasArchive, Converter={StaticResource BoolVis}}"/>
+                                    <TextBlock x:Name="Star" Tag="fav" Text="&#xE734;" FontFamily="Segoe MDL2 Assets" Padding="5,7" FontSize="15" Foreground="{StaticResource Muted}"
+                                               Cursor="Hand" ToolTip="Избранное" Background="Transparent"/>
+                                </StackPanel>
+                            </Grid>
+                            <DataTemplate.Triggers>
+                                <DataTrigger Binding="{Binding IsFavorite}" Value="True">
+                                    <Setter TargetName="Star" Property="Text" Value="&#xE735;"/>
+                                    <Setter TargetName="Star" Property="Foreground" Value="#F5B83D"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                                    <Setter TargetName="NameText" Property="Foreground" Value="{StaticResource Accent}"/>
+                                </DataTrigger>
+                            </DataTemplate.Triggers>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </Grid>
         </DockPanel>
 
         <!-- Видео -->
@@ -139,14 +149,25 @@
                         <ContextMenu x:Name="VideoMenu" Opened="VideoMenu_Opened"/>
                     </Grid.ContextMenu>
 
+                    <StackPanel x:Name="IdlePanel" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12">
+                        <TextBlock x:Name="IdleIcon" Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" HorizontalAlignment="Center"
+                                   Foreground="{StaticResource Accent}" FontSize="36"/>
+                        <TextBlock x:Name="IdleTitle" FontSize="19" FontWeight="SemiBold" Foreground="White"
+                                   Text="Запуск плеера…" TextAlignment="Center" Margin="0,14,0,5" TextWrapping="Wrap"/>
+                        <TextBlock x:Name="IdleHint" Foreground="{StaticResource Muted}" TextAlignment="Center"
+                                   TextWrapping="Wrap" MaxWidth="340"/>
+                        <Button x:Name="IdleAction" Focusable="False" Margin="0,16,0,0" HorizontalAlignment="Center" Visibility="Collapsed"
+                                Click="IdleAction_Click" Background="{StaticResource Primary}" Foreground="White"/>
+                    </StackPanel>
+
                     <!-- Кнопка вызова боковой панели, когда она скрыта в оконном режиме -->
-                    <Button x:Name="ShowSidebarBtn" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16"
+                    <Button x:Name="ShowSidebarBtn" Focusable="False" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="16"
                             Background="#D8101318" BorderBrush="#232833" BorderThickness="1"
-                            Content="☰  Каналы" Padding="10,6" ToolTip="Показать боковую панель (B)"
+                            Content="Каналы" Padding="10,6" ToolTip="Показать боковую панель (B)"
                             Click="SidebarToggle_Click" Visibility="Collapsed"/>
 
                     <!-- Список каналов поверх видео в полноэкранном режиме -->
-                    <Border x:Name="FsList" HorizontalAlignment="Left" Width="540" Margin="24,24,0,24"
+                    <Border x:Name="FsList" Panel.ZIndex="10" HorizontalAlignment="Left" Width="540" Margin="12"
                             Background="#D8101318" CornerRadius="10" Visibility="Collapsed">
                         <DockPanel>
                             <DockPanel DockPanel.Dock="Top" Margin="18,14,18,8">
@@ -154,58 +175,61 @@
                                 <TextBlock x:Name="FsGroup" Foreground="White" FontSize="18" FontWeight="SemiBold"
                                            TextTrimming="CharacterEllipsis"/>
                             </DockPanel>
-                            <ListBox x:Name="FsChannels" Focusable="False" Margin="0,0,0,10"
-                                     PreviewMouseLeftButtonUp="FsChannels_PreviewMouseLeftButtonUp">
-                                <ListBox.ItemContainerStyle>
-                                    <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
-                                        <Setter Property="Focusable" Value="False"/>
-                                    </Style>
-                                </ListBox.ItemContainerStyle>
-                                <ListBox.ItemTemplate>
-                                    <DataTemplate>
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="40"/>
-                                                <ColumnDefinition Width="54"/>
-                                                <ColumnDefinition/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBlock Text="{Binding Number}" Foreground="#8A93A3" FontSize="15" VerticalAlignment="Center"/>
-                                            <Border Grid.Column="1" Width="46" Height="30" CornerRadius="4" Background="#1A1E25">
-                                                <Image Source="{Binding LogoImage}"
-                                                       Stretch="Uniform" Margin="2" RenderOptions.BitmapScalingMode="HighQuality"/>
-                                            </Border>
-                                            <StackPanel Grid.Column="2" Margin="10,0,4,0" VerticalAlignment="Center">
-                                                <TextBlock x:Name="NameText" Text="{Binding Name}" Foreground="White" FontSize="15"
-                                                           FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                                                <TextBlock Text="{Binding NowTitle}" Foreground="#A8B0BD" TextTrimming="CharacterEllipsis"
-                                                           Margin="0,1,0,3" Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
-                                                <ProgressBar Style="{StaticResource ThinProgress}" Value="{Binding NowProgress, Mode=OneWay}"
-                                                             Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
-                                            </StackPanel>
-                                        </Grid>
-                                        <DataTemplate.Triggers>
-                                            <DataTrigger Binding="{Binding IsPlaying}" Value="True">
-                                                <Setter TargetName="NameText" Property="Foreground" Value="{StaticResource Accent}"/>
-                                            </DataTrigger>
-                                        </DataTemplate.Triggers>
-                                    </DataTemplate>
-                                </ListBox.ItemTemplate>
-                            </ListBox>
+                            <Grid>
+                                <TextBlock x:Name="FsEmpty" VerticalAlignment="Center" HorizontalAlignment="Center"
+                                           Margin="16" TextWrapping="Wrap" Foreground="{StaticResource Muted}"/>
+                                <ListBox x:Name="FsChannels" Focusable="False" Margin="0,0,0,10"
+                                         PreviewMouseLeftButtonUp="FsChannels_PreviewMouseLeftButtonUp">
+                                    <ListBox.ItemContainerStyle>
+                                        <Style TargetType="ListBoxItem" BasedOn="{StaticResource {x:Type ListBoxItem}}">
+                                            <Setter Property="Focusable" Value="False"/>
+                                        </Style>
+                                    </ListBox.ItemContainerStyle>
+                                    <ListBox.ItemTemplate>
+                                        <DataTemplate>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="40"/>
+                                                    <ColumnDefinition Width="54"/>
+                                                    <ColumnDefinition/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Text="{Binding Number}" Foreground="#8A93A3" FontSize="15" VerticalAlignment="Center"/>
+                                                <Border Grid.Column="1" Width="46" Height="30" CornerRadius="4" Background="#1A1E25">
+                                                    <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource ChannelBadge}"/>
+                                                </Border>
+                                                <StackPanel Grid.Column="2" Margin="10,0,4,0" VerticalAlignment="Center">
+                                                    <TextBlock x:Name="NameText" Text="{Binding Name}" Foreground="White" FontSize="15"
+                                                               FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding NowTitle}" Foreground="#A8B0BD" TextTrimming="CharacterEllipsis"
+                                                               Margin="0,1,0,3" Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
+                                                    <ProgressBar Style="{StaticResource ThinProgress}" Value="{Binding NowProgress, Mode=OneWay}"
+                                                                 Visibility="{Binding NowTitle, Converter={StaticResource EmptyVis}}"/>
+                                                </StackPanel>
+                                            </Grid>
+                                            <DataTemplate.Triggers>
+                                                <DataTrigger Binding="{Binding IsPlaying}" Value="True">
+                                                    <Setter TargetName="NameText" Property="Foreground" Value="{StaticResource Accent}"/>
+                                                </DataTrigger>
+                                            </DataTemplate.Triggers>
+                                        </DataTemplate>
+                                    </ListBox.ItemTemplate>
+                                </ListBox>
+                            </Grid>
                         </DockPanel>
                     </Border>
 
-                    <Border x:Name="CenterBox" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    <Border x:Name="CenterBox" IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center"
                             Background="#B0000000" CornerRadius="8" Padding="18,10" Visibility="Collapsed">
-                        <TextBlock x:Name="CenterText" Foreground="White" FontSize="18"/>
+                        <TextBlock x:Name="CenterText" Foreground="White" FontSize="16" TextWrapping="Wrap" TextAlignment="Center"/>
                     </Border>
 
-                    <Border x:Name="VolumeBox" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="24"
+                    <Border x:Name="VolumeBox" IsHitTestVisible="False" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="24"
                             Background="#B0000000" CornerRadius="8" Padding="14,8" Visibility="Collapsed">
-                        <TextBlock x:Name="VolumeText" Foreground="White" FontSize="16"/>
+                        <TextBlock x:Name="VolumeText" TextWrapping="Wrap" Foreground="White" FontSize="16"/>
                     </Border>
 
                     <!-- Экранное инфо (OSD) -->
-                    <Border x:Name="Osd" VerticalAlignment="Bottom" Margin="24,0,24,68" Padding="20,14"
+                    <Border x:Name="Osd" IsHitTestVisible="False" VerticalAlignment="Bottom" Margin="24,0,24,68" Padding="20,14"
                             Background="#C8101318" CornerRadius="10" Visibility="Collapsed">
                         <Grid>
                             <Grid.ColumnDefinitions>
@@ -213,23 +237,23 @@
                                 <ColumnDefinition/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
-                            <Border Width="90" Height="56" CornerRadius="6" Background="#1A1E25" Margin="0,0,16,0" VerticalAlignment="Top">
+                            <Border x:Name="OsdLogoBox" Width="90" Height="56" CornerRadius="6" Background="#1A1E25" Margin="0,0,16,0" VerticalAlignment="Top">
                                 <Image x:Name="OsdLogo" Stretch="Uniform" Margin="4"/>
                             </Border>
                             <StackPanel Grid.Column="1">
-                                <StackPanel Orientation="Horizontal">
+                                <DockPanel>
                                     <TextBlock x:Name="OsdNumber" Foreground="#8A93A3" FontSize="20" Margin="0,0,10,0"/>
-                                    <TextBlock x:Name="OsdName" Foreground="White" FontSize="20" FontWeight="SemiBold"/>
-                                    <Border x:Name="OsdArchive" Background="#C0392B" CornerRadius="4" Padding="6,1"
-                                            Margin="12,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
+                                    <Border x:Name="OsdArchive" DockPanel.Dock="Right" Background="#A63A31" CornerRadius="4" Padding="6,1"
+                                            Margin="8,0,0,0" VerticalAlignment="Center" Visibility="Collapsed">
                                         <TextBlock Text="АРХИВ" Foreground="White" FontSize="11" FontWeight="Bold"/>
                                     </Border>
-                                </StackPanel>
+                                    <TextBlock x:Name="OsdName" Foreground="White" FontSize="20" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                </DockPanel>
                                 <TextBlock x:Name="OsdTitle" Foreground="White" FontSize="15" Margin="0,6,0,0" TextTrimming="CharacterEllipsis"/>
                                 <ProgressBar x:Name="OsdProgress" Style="{StaticResource ThinProgress}" Margin="0,8,0,6"/>
                                 <TextBlock x:Name="OsdNext" Foreground="#8A93A3" TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
-                            <StackPanel Grid.Column="2" Margin="16,0,0,0" HorizontalAlignment="Right">
+                            <StackPanel x:Name="OsdClockBox" Grid.Column="2" Margin="16,0,0,0" HorizontalAlignment="Right">
                                 <TextBlock x:Name="OsdClock" Foreground="White" FontSize="20" HorizontalAlignment="Right"/>
                                 <TextBlock x:Name="OsdTime" Foreground="#8A93A3" HorizontalAlignment="Right" Margin="0,6,0,0"/>
                             </StackPanel>
@@ -250,11 +274,11 @@
 
                             <!-- Левая часть: Боковая панель, Пауза, Звук -->
                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="ControlSidebarBtn" Content="☰" Padding="8,4" Margin="0,0,6,0"
+                                <Button x:Name="ControlSidebarBtn" Style="{StaticResource IconButton}" Content="&#xE700;" Padding="8,4" Margin="0,0,6,0"
                                         ToolTip="Боковая панель (B)" Click="SidebarToggle_Click"/>
-                                <Button x:Name="PlayPauseBtn" Content="⏸" Padding="8,4" Margin="0,0,6,0"
+                                <Button x:Name="PlayPauseBtn" Style="{StaticResource IconButton}" Content="&#xE769;" Padding="8,4" Margin="0,0,6,0"
                                         ToolTip="Пауза (Пробел)" Click="PlayPauseBtn_Click"/>
-                                <Button x:Name="ControlMuteBtn" Content="🔊" Padding="6,4" Margin="0,0,6,0"
+                                <Button x:Name="ControlMuteBtn" Style="{StaticResource IconButton}" Content="&#xE995;" Padding="6,4" Margin="0,0,6,0"
                                         ToolTip="Без звука (M)" Click="MuteBtn_Click"/>
                                 <Slider x:Name="ControlVolumeSlider" Width="100" VerticalAlignment="Center" Margin="0,0,6,0"
                                         Minimum="0" Maximum="150" Value="80" IsMoveToPointEnabled="True"
@@ -275,11 +299,11 @@
 
                             <!-- Правая часть: Закрепить, EPG, Полный экран -->
                             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
-                                <Button x:Name="PinBtn" Content="📌" Padding="8,4" Margin="0,0,6,0"
+                                <Button x:Name="PinBtn" Style="{StaticResource IconButton}" Content="&#xE718;" Padding="8,4" Margin="0,0,6,0"
                                         ToolTip="Поверх остальных окон (Ctrl+T)" Click="PinBtn_Click"/>
-                                <Button Content="📅" Padding="8,4" Margin="0,0,6,0"
+                                <Button x:Name="ControlEpgBtn" Style="{StaticResource IconButton}" Content="&#xE787;" Padding="8,4" Margin="0,0,6,0"
                                         ToolTip="Программа передач (G)" Click="EpgButton_Click"/>
-                                <Button x:Name="FullscreenBtn" Content="⛶" Padding="8,4"
+                                <Button x:Name="FullscreenBtn" Style="{StaticResource IconButton}" Content="&#xE740;" Padding="8,4"
                                         ToolTip="Полный экран (F)" Click="FullscreenBtn_Click"/>
                             </StackPanel>
                         </Grid>
@@ -291,10 +315,10 @@
         <!-- Программа передач -->
         <DockPanel x:Name="EpgPanel" Grid.Column="3" Width="370" Background="{StaticResource Panel}" Visibility="Collapsed">
             <DockPanel DockPanel.Dock="Top" Margin="16,14,10,8">
-                <Button DockPanel.Dock="Right" Content="✕" Padding="10,4" Click="EpgClose_Click"/>
+                <Button DockPanel.Dock="Right" Content="&#xE711;" Style="{StaticResource IconButton}" VerticalAlignment="Top" ToolTip="Закрыть программу" Click="EpgClose_Click"/>
                 <StackPanel>
                     <TextBlock x:Name="EpgTitle" FontSize="17" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
-                    <TextBlock x:Name="EpgSub" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
+                    <TextBlock x:Name="EpgSub" TextWrapping="Wrap" Foreground="{StaticResource Muted}" Margin="0,2,0,0"/>
                 </StackPanel>
             </DockPanel>
             <Border DockPanel.Dock="Bottom" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0"
@@ -310,7 +334,7 @@
                     <GroupStyle>
                         <GroupStyle.HeaderTemplate>
                             <DataTemplate>
-                                <TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="{StaticResource Accent}"
+                                <TextBlock Text="{Binding Name}" ToolTip="{Binding Name}" FontWeight="SemiBold" Foreground="{StaticResource Accent}"
                                            Margin="16,12,0,4"/>
                             </DataTemplate>
                         </GroupStyle.HeaderTemplate>
@@ -341,7 +365,7 @@
                                     <Condition Binding="{Binding IsPast}" Value="True"/>
                                     <Condition Binding="{Binding CanPlay}" Value="False"/>
                                 </MultiDataTrigger.Conditions>
-                                <Setter TargetName="Title" Property="Foreground" Value="#5C6370"/>
+                                <Setter TargetName="Title" Property="Foreground" Value="{StaticResource Muted}"/>
                             </MultiDataTrigger>
                         </DataTemplate.Triggers>
                     </DataTemplate>

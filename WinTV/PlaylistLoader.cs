@@ -5,6 +5,9 @@ namespace WinTV;
 
 public static class PlaylistLoader
 {
+    public static bool IsWebUrl(string value) =>
+        Uri.TryCreate(value, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https" && uri.Host.Length > 0;
+
     public static (List<Channel> Channels, string? EpgUrl) ParseValid(string text)
     {
         if (!text.TrimStart('\uFEFF', ' ', '\r', '\n', '\t').StartsWith("#EXTM3U", StringComparison.OrdinalIgnoreCase))
@@ -15,22 +18,52 @@ public static class PlaylistLoader
         return result;
     }
 
+    static readonly TimeSpan MaxAge = TimeSpan.FromHours(6);
+
     public static async Task<(List<Channel> Channels, string? EpgUrl, string? Warning)> LoadAsync(
-        string url, string cache, HttpClient http, CancellationToken ct)
+        string url, string cache, HttpClient http, CancellationToken ct, bool forceRefresh = false,
+        Action<List<Channel>>? showStale = null)
     {
+        ct.ThrowIfCancellationRequested();
+        string? saved = null;
+        (List<Channel> Channels, string? EpgUrl)? cached = null;
+        if (File.Exists(cache))
+        {
+            try
+            {
+                var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(cache);
+                saved = await File.ReadAllTextAsync(cache, ct);
+                cached = await Task.Run(() => ParseValid(saved), ct);
+                ct.ThrowIfCancellationRequested();
+                if (!forceRefresh && age >= TimeSpan.Zero && age < MaxAge)
+                    return (cached.Value.Channels, cached.Value.EpgUrl, null);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                // Повреждённая или недоступная копия не должна блокировать загрузку с сервера.
+                AppLog.Error("Playlist cache", ex);
+            }
+        }
+
+        ct.ThrowIfCancellationRequested();
+        // До первого ConfigureAwait(false) остаёмся на диспетчере вызывающего окна.
+        if (!forceRefresh && cached is { } old) showStale?.Invoke(old.Channels);
         string text;
         (List<Channel> Channels, string? EpgUrl) parsed;
         try
         {
-            text = await http.GetStringAsync(url, ct);
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            request.CancelAfter(TimeSpan.FromSeconds(20));
+            text = await http.GetStringAsync(url, request.Token).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            parsed = ParseValid(text);
+            parsed = cached.HasValue && text == saved
+                ? cached.Value
+                : await Task.Run(() => ParseValid(text), ct).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception) when (File.Exists(cache))
+        catch (Exception ex) when (cached.HasValue && ex is HttpRequestException or OperationCanceledException or InvalidDataException or IOException)
         {
-            parsed = ParseValid(await File.ReadAllTextAsync(cache, ct));
-            return (parsed.Channels, parsed.EpgUrl, "Открыт сохранённый плейлист");
+            ct.ThrowIfCancellationRequested();
+            return (cached.Value.Channels, cached.Value.EpgUrl, "Не удалось обновить плейлист · открыта копия с диска");
         }
         ct.ThrowIfCancellationRequested();
         string? warning = null;

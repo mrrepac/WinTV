@@ -13,28 +13,43 @@ public static class Epg
 {
     static readonly TimeSpan MaxAge = TimeSpan.FromHours(12);
 
-    public static async Task<string> EnsureFileAsync(string url, HttpClient http, CancellationToken ct = default, string? cacheDirectory = null)
+    public static string CacheFile(string url, string? cacheDirectory = null)
     {
         var hash = Convert.ToHexString(SHA1.HashData(Encoding.UTF8.GetBytes(url)))[..10];
-        var file = Path.Combine(cacheDirectory ?? Settings.Dir, $"epg_{hash}.xml");
-        if (File.Exists(file) && DateTime.Now - File.GetLastWriteTime(file) < MaxAge) return file;
+        return Path.Combine(cacheDirectory ?? Settings.Dir, $"epg_{hash}.xml");
+    }
+
+    public static bool IsFresh(string file)
+    {
+        var age = DateTime.UtcNow - File.GetLastWriteTimeUtc(file);
+        return age >= TimeSpan.Zero && age < MaxAge;
+    }
+
+    public static async Task<string> EnsureFileAsync(string url, HttpClient http, CancellationToken ct = default,
+        string? cacheDirectory = null, bool forceRefresh = false)
+    {
+        ct.ThrowIfCancellationRequested();
+        var file = CacheFile(url, cacheDirectory);
+        if (!forceRefresh && IsFresh(file)) return file;
 
         Directory.CreateDirectory(cacheDirectory ?? Settings.Dir);
         var tmp = file + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct))
+            using var request = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            request.CancelAfter(http.Timeout);
+            using (var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, request.Token).ConfigureAwait(false))
             {
                 resp.EnsureSuccessStatusCode();
-                await using var src = await resp.Content.ReadAsStreamAsync();
+                await using var src = await resp.Content.ReadAsStreamAsync(request.Token);
                 await using var dst = File.Create(tmp);
-                await src.CopyToAsync(dst, ct);
+                await src.CopyToAsync(dst, request.Token);
             }
             await Task.Run(() => ValidateFile(tmp, ct), ct);
             ct.ThrowIfCancellationRequested();
             File.Move(tmp, file, true);
         }
-        catch when (!ct.IsCancellationRequested && File.Exists(file))
+        catch when (!forceRefresh && !ct.IsCancellationRequested && File.Exists(file))
         {
             // Нет сети — используем старую программу.
         }
@@ -58,8 +73,9 @@ public static class Epg
         while (reader.Read()) ct.ThrowIfCancellationRequested();
     }
 
-    public static Dictionary<Channel, List<Programme>> Load(string file, IList<Channel> channels)
+    public static Dictionary<Channel, List<Programme>> Load(string file, IList<Channel> channels, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         var now = DateTime.Now;
         var minStop = now.AddDays(-(Math.Max(channels.Select(c => c.ArchiveDays).DefaultIfEmpty(0).Max(), 1) + 1));
         var maxStart = now.AddDays(3);
@@ -92,6 +108,7 @@ public static class Epg
 
         while (!r.EOF)
         {
+            ct.ThrowIfCancellationRequested();
             if (r.NodeType != XmlNodeType.Element) { r.Read(); continue; }
 
             if (r.Name == "channel")
@@ -113,7 +130,7 @@ public static class Epg
                 if (!map.ContainsKey(chId)
                     || !TryParseTime(r.GetAttribute("start"), out var start)
                     || !TryParseTime(r.GetAttribute("stop"), out var stop)
-                    || stop < minStop || start > maxStart)
+                    || stop <= start || stop < minStop || start > maxStart)
                 {
                     r.Skip();
                     continue;
@@ -206,9 +223,11 @@ public static class Epg
         if (tz.Length >= 5 && (tz[0] == '+' || tz[0] == '-')
             && int.TryParse(tz.AsSpan(1, 2), out var hh) && int.TryParse(tz.AsSpan(3, 2), out var mm))
         {
+            if (hh is < 0 or > 14 || mm is < 0 or > 59 || (hh == 14 && mm != 0)) return false;
             offset = new TimeSpan(hh, mm, 0);
             if (tz[0] == '-') offset = -offset;
         }
+        if (dt.Ticks - offset.Ticks < 0 || dt.Ticks - offset.Ticks > DateTime.MaxValue.Ticks) return false;
         local = new DateTimeOffset(dt, offset).LocalDateTime;
         return true;
     }

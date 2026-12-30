@@ -8,13 +8,27 @@
         <SolidColorBrush x:Key="Panel2" Color="#12151A"/>
         <SolidColorBrush x:Key="Hover" Color="#1E232C"/>
         <SolidColorBrush x:Key="Selected" Color="#2B3445"/>
-        <SolidColorBrush x:Key="Accent" Color="#4C8DFF"/>
+        <SolidColorBrush x:Key="Accent" Color="#75A9FF"/>
+        <SolidColorBrush x:Key="Primary" Color="#255AB9"/>
         <SolidColorBrush x:Key="Text" Color="#E6E6E6"/>
-        <SolidColorBrush x:Key="Muted" Color="#8A93A3"/>
+        <SolidColorBrush x:Key="Muted" Color="#A2ACBD"/>
         <SolidColorBrush x:Key="Line" Color="#232833"/>
 
         <local:BoolToVisibility x:Key="BoolVis"/>
         <local:EmptyToCollapsed x:Key="EmptyVis"/>
+
+        <DataTemplate x:Key="ChannelBadge">
+            <Grid>
+                <TextBlock x:Name="Initial" Text="{Binding Initial}" Foreground="{StaticResource Muted}"
+                           VerticalAlignment="Center" HorizontalAlignment="Center" FontWeight="SemiBold" Visibility="Collapsed"/>
+                <Image Source="{Binding LogoImage}" Stretch="Uniform" Margin="2" RenderOptions.BitmapScalingMode="HighQuality"/>
+            </Grid>
+            <DataTemplate.Triggers>
+                <DataTrigger Binding="{Binding LogoImage}" Value="{x:Null}">
+                    <Setter TargetName="Initial" Property="Visibility" Value="Visible"/>
+                </DataTrigger>
+            </DataTemplate.Triggers>
+        </DataTemplate>
 
         <Style TargetType="ScrollBar">
             <Setter Property="Width" Value="8"/>
@@ -84,12 +98,12 @@
             <Setter Property="Background" Value="{StaticResource Hover}"/>
             <Setter Property="Padding" Value="12,7"/>
             <Setter Property="Cursor" Value="Hand"/>
-            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Border x:Name="Bd" Background="{TemplateBinding Background}" CornerRadius="6"
-                                Padding="{TemplateBinding Padding}">
+                                BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" Padding="{TemplateBinding Padding}">
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                               VerticalAlignment="Center"/>
                         </Border>
@@ -101,6 +115,25 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter Property="BorderBrush" Value="{StaticResource Accent}"/>
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.5"/>
+                    <Setter Property="Cursor" Value="Arrow"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="IconButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+            <Setter Property="FontSize" Value="15"/>
+            <Setter Property="MinWidth" Value="32"/>
+            <Setter Property="MinHeight" Value="30"/>
+            <Setter Property="Padding" Value="7,5"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding ToolTip, RelativeSource={RelativeSource Self}}"/>
         </Style>
 
         <Style TargetType="TextBox">
